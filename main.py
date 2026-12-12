@@ -1,6 +1,10 @@
 
 import os
 import logging
+import asyncio
+import hashlib
+
+from aiohttp import web
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup
 )
@@ -10,8 +14,21 @@ from telegram.ext import (
 )
 
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 TOKEN = os.getenv("BOT_TOKEN")
+BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+PORT = int(os.getenv("PORT", "10000"))
+
+if not TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN")
+
+if not BASE_URL:
+    raise RuntimeError("Не найден RENDER_EXTERNAL_URL")
+
+WEBHOOK_SECRET = hashlib.sha256(
+    TOKEN.encode()
+).hexdigest()[:40]
 
 LEVELS = ["Начальный", "Средний", "Продвинутый"]
 
@@ -42,7 +59,7 @@ def class_keyboard():
         for i in range(1, 13)
     ]
     return InlineKeyboardMarkup(
-        [buttons[i:i+3] for i in range(0, 12, 3)]
+        [buttons[i:i + 3] for i in range(0, 12, 3)]
     )
 
 
@@ -102,11 +119,23 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_menu(query, user)
 
     elif data == "exam":
+        if "level" not in user:
+            await query.edit_message_text(
+                "Сначала выбери класс и уровень командой /start."
+            )
+            return
+
         user["question"] = 0
         user["score"] = 0
         await send_question(query, user)
 
     elif data.startswith("answer:"):
+        if "question" not in user:
+            await query.edit_message_text(
+                "Начни экзамен заново командой /start."
+            )
+            return
+
         answer = int(data.split(":")[1])
         index = user["question"]
 
@@ -150,7 +179,8 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
     elif data == "next":
-        user["level"] = user["unlocked"]
+        if user.get("unlocked", 0) > user.get("level", 0):
+            user["level"] = user["unlocked"]
         await show_menu(query, user)
 
 
@@ -158,7 +188,7 @@ async def show_menu(query, user):
     grade = user["grade"]
     level = user["level"]
 
-    buttons = [
+    menu_buttons = [
         [InlineKeyboardButton(
             "📖 Открыть урок", callback_data="lesson"
         )],
@@ -167,11 +197,10 @@ async def show_menu(query, user):
         )]
     ]
 
-    if user["unlocked"] > level:
-        buttons.append([
+    if user.get("unlocked", 0) > level:
+        menu_buttons.append([
             InlineKeyboardButton(
-                "🔓 Следующий уровень",
-                callback_data="next"
+                "🔓 Следующий уровень", callback_data="next"
             )
         ])
 
@@ -180,7 +209,7 @@ async def show_menu(query, user):
         f"Класс: {grade}\n"
         f"Уровень: {LEVELS[level]}\n\n"
         "Выбери занятие:",
-        reply_markup=InlineKeyboardMarkup(buttons)
+        reply_markup=InlineKeyboardMarkup(menu_buttons)
     )
 
 
@@ -201,15 +230,64 @@ async def send_question(query, user):
     )
 
 
-def main():
-    if not TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в Railway Variables")
+async def telegram_webhook(request):
+    if request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token"
+    ) != WEBHOOK_SECRET:
+        raise web.HTTPForbidden()
 
-    app = Application.builder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CallbackQueryHandler(buttons))
-    app.run_polling()
+    try:
+        data = await request.json()
+        update = Update.de_json(data, application.bot)
+        await application.update_queue.put(update)
+    except Exception:
+        logger.exception("Ошибка обработки обновления Telegram")
+        raise web.HTTPBadRequest()
+
+    return web.Response(text="OK")
+
+
+async def health(request):
+    return web.Response(text="Arabic Learning School is running")
+
+
+async def run():
+    global application
+
+    application = Application.builder().token(TOKEN).build()
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CallbackQueryHandler(buttons))
+
+    await application.initialize()
+    await application.start()
+
+    web_app = web.Application()
+    web_app.router.add_get("/", health)
+    web_app.router.add_post(
+        f"/telegram/{WEBHOOK_SECRET}", telegram_webhook
+    )
+
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+
+    await application.bot.set_webhook(
+        url=f"{BASE_URL}/telegram/{WEBHOOK_SECRET}",
+        secret_token=WEBHOOK_SECRET
+    )
+
+    logger.info("Telegram webhook запущен: %s", BASE_URL)
+
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+        await application.stop()
+        await application.shutdown()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(run())
+  
